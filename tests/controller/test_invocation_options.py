@@ -103,7 +103,7 @@ class TestInvocationOptions(TestCase):
                     second.run()
                 self.assertEqual(dict(first.config.request.headers)["accept"], "application/json")
                 self.assertEqual(dict(second.config.request.headers), dict(DEFAULT_HEADERS))
-                self.assertEqual(DEFAULT_HEADERS["accept"], "*/*")
+                self.assertTrue(DEFAULT_HEADERS["accept"].startswith("text/html,"))
                 self.assertNotIn("x-owner", DEFAULT_HEADERS)
 
     def test_failed_preparation_cannot_contaminate_another_owner(self):

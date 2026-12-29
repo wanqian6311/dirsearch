@@ -18,6 +18,7 @@ from lib.connection.proxy import (
 )
 from lib.connection.response import NativeResponse
 from lib.core.filter_config import FilterConfig
+from lib.core.fingerprint import is_client_hint_header
 from lib.core.request_config import RequestConfig
 from lib.core.exceptions import RequestException
 from lib.core.native_runtime import (
@@ -71,6 +72,11 @@ class NativeHTTPBackend:
         auth_override: tuple[str, str] | None = None,
         ip_overrides: IPOverrides | None = None,
     ) -> None:
+        if config.tls_impersonate:
+            raise RequestException(
+                "TLS impersonation requires the Python request backend; "
+                "the native Rust backend uses rustls"
+            )
         try:
             import dirsearch_native
         except ImportError as e:
@@ -117,7 +123,13 @@ class NativeHTTPBackend:
             (name, value)
             for name, value in self.config.headers
             if not (
-                (self._random_user_agents and name.lower() == "user-agent")
+                (
+                    self._random_user_agents
+                    and (
+                        name.lower() == "user-agent"
+                        or is_client_hint_header(name)
+                    )
+                )
                 or (self._auth_type and name.lower() == "authorization")
             )
         ]

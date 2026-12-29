@@ -63,9 +63,16 @@ from .request_target import (
     RequestTargetURL,
     join_request_target,
 )
-from lib.connection.response import AsyncResponse, Response
+from lib.connection import tls as tls_backend
+from lib.connection.response import (
+    AsyncCurlResponse,
+    AsyncResponse,
+    CurlResponse,
+    Response,
+)
 from lib.core.request_config import RequestConfig
 from lib.core.exceptions import RequestException
+from lib.core.fingerprint import headers_for_random_user_agent
 from lib.core.logger import RunLogger
 from lib.core.settings import (
     MAX_REDIRECTS,
@@ -425,7 +432,9 @@ class BaseRequester:
         self.headers = CaseInsensitiveDict(self.config.headers)
         self.agents: list[str] = []
         self.session = None
+        self.replay_session = None
         self._configured_auth = None
+        self._tls_state = None
 
         self._cert = None
         if self.config.cert_file and self.config.key_file:
@@ -462,6 +471,12 @@ class BaseRequester:
     def set_ip(self, host: str, port: int, ip_address: str) -> None:
         """Force the connection IP for a host while preserving its Host and SNI."""
         self._ip_overrides.set_override(host, port, ip_address)
+        if self.config.tls_impersonate:
+            tls_backend.update_ip_overrides(self.session, self._ip_overrides)
+            if self.replay_session is not None:
+                tls_backend.update_ip_overrides(
+                    self.replay_session, self._ip_overrides
+                )
 
     def request_path(self, path: str) -> str:
         return append_query_string(path, self._query)
@@ -473,11 +488,28 @@ class BaseRequester:
         if not self.agents:
             return self.headers
 
-        request_headers = CaseInsensitiveDict(self.headers)
-        request_headers["user-agent"] = random.choice(self.agents)
-        return request_headers
+        return headers_for_random_user_agent(
+            self.headers, random.choice(self.agents)
+        )
+
+    def _tls_headers(self) -> CaseInsensitiveDict:
+        headers = self._request_headers()
+        authorization = self._tls_state.authorization_header()
+        if authorization:
+            headers = CaseInsensitiveDict(headers)
+            headers["authorization"] = authorization
+        elif self._tls_state.request_auth() is not None and "authorization" in headers:
+            headers = CaseInsensitiveDict(headers)
+            headers.pop("authorization", None)
+        return headers
 
     def reset_auth(self) -> None:
+        if self.config.tls_impersonate:
+            self._tls_state.restore(self._configured_auth)
+            self._tls_state.apply_session_options(self.session)
+            if self.replay_session is not None:
+                self._tls_state.apply_session_options(self.replay_session)
+            return
         self.session.auth = self._configured_auth
 
     def wait_for_rate_limit(self) -> None:
@@ -514,7 +546,25 @@ class Requester(BaseRequester):
     def __init__(self, config: RequestConfig, *, logger: RunLogger | None = None) -> None:
         super().__init__(config, logger=logger)
 
+        if config.tls_impersonate:
+            self._tls_state = tls_backend.CurlAuthState()
+            self.session = tls_backend.build_sync_session(
+                config,
+                cert=self._cert,
+                network_interface=config.network_interface,
+                ip_overrides=self._ip_overrides,
+                headers=self.headers,
+            )
+            if config.auth:
+                self.set_auth(config.auth_type, config.auth)
+            self._tls_state.apply_session_options(self.session)
+            self._configured_auth = self._tls_state.snapshot()
+            return
+
         self.session = requests.Session()
+        # Drop library defaults (python-requests UA, */* Accept and implicit
+        # Connection: keep-alive) so only the browser profile headers go on wire.
+        self.session.headers.clear()
         self.session.max_redirects = MAX_REDIRECTS
         self.session.verify = False
         self.session.cert = self._cert
@@ -535,6 +585,11 @@ class Requester(BaseRequester):
         self._configured_auth = self.session.auth
 
     def set_auth(self, type: str, credential: str) -> None:
+        if self._tls_state is not None:
+            self._tls_state.set(type, credential)
+            self._tls_state.apply_session_options(self.session)
+            return
+
         if type in ("bearer", "jwt"):
             self.session.auth = HTTPBearerAuth(credential)
         else:
@@ -554,8 +609,88 @@ class Requester(BaseRequester):
     def close(self) -> None:
         self.session.close()
 
+    def _tls_request(self, path: str, proxy: str | None = None) -> Response:
+        self.wait_for_rate_limit()
+
+        err_msg = None
+        request_path = self.request_path(path)
+        quoted_request_path = safequote(request_path)
+        url = self._url + quoted_request_path
+
+        for _ in range(self.config.max_retries + 1):
+            try:
+                proxy_url = tls_backend.select_proxy_url(
+                    url,
+                    proxy=proxy,
+                    config_proxies=self.config.proxies,
+                    proxy_cred=self.proxy_cred,
+                )
+                headers = self._tls_headers()
+                target = tls_backend.target_for_headers(
+                    self.config, headers, self.session.impersonate
+                )
+                start_time = time.perf_counter()
+                origin_response = self.session.request(
+                    self.config.method,
+                    url,
+                    headers=headers,
+                    content=self.config.body,
+                    auth=self._tls_state.request_auth(),
+                    timeout=self.config.timeout,
+                    allow_redirects=self.config.follow_redirects,
+                    max_redirects=MAX_REDIRECTS,
+                    proxy=proxy_url,
+                    verify=False,
+                    accept_encoding=headers.get("accept-encoding") or None,
+                    impersonate=target,
+                    quote=False,
+                    http_version="v2tls",
+                    stream=True,
+                    interface=self.config.network_interface,
+                    cert=self._cert,
+                )
+                try:
+                    if (
+                        proxy_url
+                        and origin_response.status_code
+                        == PROXY_AUTHENTICATION_REQUIRED
+                    ):
+                        raise RequestException("Proxy authentication required")
+                    response = CurlResponse(
+                        url,
+                        origin_response,
+                        capture_full_body=self.config.capture_full_body,
+                    )
+                finally:
+                    origin_response.close()
+                response.elapsed = time.perf_counter() - start_time
+
+                log_msg = f'"{self.config.method} {response.url}" {response.status} - {response.length}B'
+
+                if response.redirect:
+                    log_msg += f" - LOCATION: {response.redirect}"
+
+                self.logger.info(log_msg)
+
+                return response
+
+            except RequestException:
+                raise
+            except Exception as e:
+                self.logger.exception(e)
+                err_msg, immediate = tls_backend.format_curl_error(
+                    e, url, proxy=proxy, logger=self.logger
+                )
+                if immediate:
+                    raise RequestException(err_msg) from e
+
+        raise RequestException(err_msg)
+
     # :path: is expected not to start with "/"
     def request(self, path: str, proxy: str | None = None) -> Response:
+        if self.config.tls_impersonate:
+            return self._tls_request(path, proxy=proxy)
+
         self.wait_for_rate_limit()
 
         err_msg = None
@@ -794,6 +929,22 @@ class AsyncRequester(BaseRequester):
     def __init__(self, config: RequestConfig, *, logger: RunLogger | None = None) -> None:
         super().__init__(config, logger=logger)
 
+        if config.tls_impersonate:
+            self._tls_state = tls_backend.CurlAuthState()
+            self._inherited_proxy_transports: set[httpx.AsyncBaseTransport] = set()
+            self.session = tls_backend.build_async_session(
+                config,
+                cert=self._cert,
+                network_interface=config.network_interface,
+                ip_overrides=self._ip_overrides,
+                headers=self.headers,
+            )
+            if config.auth:
+                self.set_auth(config.auth_type, config.auth)
+            self._tls_state.apply_session_options(self.session)
+            self._configured_auth = self._tls_state.snapshot()
+            return
+
         tpargs = {
             "verify": False,
             "cert": self._cert,
@@ -828,6 +979,8 @@ class AsyncRequester(BaseRequester):
             timeout=httpx.Timeout(self.config.timeout),
             max_redirects=MAX_REDIRECTS,
         )
+        # Avoid merging httpx's default python-httpx UA and Connection header.
+        self.session.headers.clear()
         self.replay_session = None
 
         if self.config.auth:
@@ -882,6 +1035,13 @@ class AsyncRequester(BaseRequester):
         return proxy
 
     def set_auth(self, type: str, credential: str) -> None:
+        if self._tls_state is not None:
+            self._tls_state.set(type, credential)
+            self._tls_state.apply_session_options(self.session)
+            if self.replay_session is not None:
+                self._tls_state.apply_session_options(self.replay_session)
+            return
+
         if type in ("bearer", "jwt"):
             self.session.auth = HTTPXBearerAuth(credential)
         else:
@@ -899,6 +1059,14 @@ class AsyncRequester(BaseRequester):
                 self.session.auth = HttpxNtlmAuth(user, password)
 
     async def close(self) -> None:
+        if self.config.tls_impersonate:
+            try:
+                if self.replay_session is not None:
+                    await self.replay_session.close()
+            finally:
+                await self.session.close()
+            return
+
         try:
             if self.replay_session is not None:
                 await self.replay_session.aclose()
@@ -906,6 +1074,24 @@ class AsyncRequester(BaseRequester):
             await self.session.aclose()
 
     async def replay_request(self, path: str, proxy: str) -> AsyncResponse:
+        if self.config.tls_impersonate:
+            if self.replay_session is None:
+                proxy_url = tls_backend.normalize_proxy_url(proxy, self.proxy_cred)
+                self.replay_session = tls_backend.build_async_session(
+                    self.config,
+                    cert=self._cert,
+                    network_interface=self.config.network_interface,
+                    ip_overrides=self._ip_overrides,
+                    headers=self._request_headers(),
+                    proxy=proxy_url,
+                )
+            self._tls_state.apply_session_options(self.replay_session)
+            self.replay_session.cookies.clear()
+            self.replay_session.cookies.update(self.session.cookies)
+            return await self._tls_async_request(
+                path, session=self.replay_session, replay=True
+            )
+
         if self.replay_session is None:
             transport = PathPreservingAsyncHTTPTransport(
                 verify=False,
@@ -919,15 +1105,107 @@ class AsyncRequester(BaseRequester):
                 timeout=httpx.Timeout(self.config.timeout),
                 max_redirects=MAX_REDIRECTS,
             )
+            self.replay_session.headers.clear()
         self.replay_session.auth = self.session.auth
         self.replay_session.cookies.clear()
         self.replay_session.cookies.update(self.session.cookies)
         return await self.request(path, self.replay_session, replay=True)
 
+    async def _tls_async_request(
+        self,
+        path: str,
+        session=None,
+        replay: bool = False,
+    ) -> AsyncResponse:
+        await self.wait_for_rate_limit()
+
+        err_msg = None
+        request_path = self.request_path(path)
+        quoted_request_path = safequote(request_path)
+        url = self._url + quoted_request_path
+        session = session or self.session
+        is_main_session = session is self.session and not replay
+
+        for _ in range(self.config.max_retries + 1):
+            try:
+                proxy_url = None
+                if is_main_session:
+                    proxy_url = tls_backend.select_proxy_url(
+                        url,
+                        proxy=None,
+                        config_proxies=self.config.proxies,
+                        proxy_cred=self.proxy_cred,
+                    )
+                headers = self._tls_headers()
+                target = tls_backend.target_for_headers(
+                    self.config, headers, self.session.impersonate
+                )
+                start_time = time.perf_counter()
+                origin_response = await session.request(
+                    self.config.method,
+                    url,
+                    headers=headers,
+                    content=self.config.body,
+                    auth=self._tls_state.request_auth(),
+                    timeout=self.config.timeout,
+                    allow_redirects=self.config.follow_redirects,
+                    max_redirects=MAX_REDIRECTS,
+                    proxy=proxy_url,
+                    verify=False,
+                    accept_encoding=headers.get("accept-encoding") or None,
+                    impersonate=target,
+                    quote=False,
+                    http_version="v2tls",
+                    stream=True,
+                    interface=self.config.network_interface,
+                    cert=self._cert,
+                )
+                try:
+                    if (
+                        origin_response.status_code
+                        == PROXY_AUTHENTICATION_REQUIRED
+                        and (replay or bool(proxy_url) or not is_main_session)
+                    ):
+                        raise RequestException("Proxy authentication required")
+                    response = await AsyncCurlResponse.create(
+                        url,
+                        origin_response,
+                        capture_full_body=self.config.capture_full_body,
+                    )
+                finally:
+                    await origin_response.aclose()
+                response.elapsed = time.perf_counter() - start_time
+
+                log_msg = f'"{self.config.method} {response.url}" {response.status} - {response.length}B'
+
+                if response.redirect:
+                    log_msg += f" - LOCATION: {response.redirect}"
+
+                self.logger.info(log_msg)
+
+                return response
+
+            except RequestException:
+                raise
+            except Exception as e:
+                self.logger.exception(e)
+                err_msg, immediate = tls_backend.format_curl_error(
+                    e, url, proxy=None, logger=self.logger
+                )
+                if immediate:
+                    raise RequestException(err_msg) from e
+
+        raise RequestException(err_msg)
+
     # :path: is expected not to start with "/"
     async def request(
         self, path: str, session: httpx.AsyncClient | None = None, replay: bool = False
     ) -> AsyncResponse:
+        if self.config.tls_impersonate:
+            return await self._tls_async_request(
+                path, session=session, replay=replay
+            )
+
         await self.wait_for_rate_limit()
 
         err_msg = None

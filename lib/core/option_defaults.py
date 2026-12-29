@@ -117,6 +117,7 @@ def default_options() -> dict[str, Any]:
         "max_rate": 0,
         "max_retries": 1,
         "network_interface": None,
+        "tls_impersonate": None,
         "ip": None,
         "exit_on_error": False,
         "crawl": False,

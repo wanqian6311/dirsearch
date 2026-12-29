@@ -8,7 +8,8 @@ PROXY_AUTHENTICATION_REQUIRED = 407
 _HTTP_STATUS_PATTERNS = (
     re.compile(
         r"(?:HTTP(?:/[0-9.]+)?|status(?: code)?|"
-        r"tunnel(?: connection)? (?:failed|unsuccessful))"
+        r"tunnel(?: connection)? (?:failed|unsuccessful)"
+        r"(?:,\s*response)?)"
         r"\s*:?\s*([1-5][0-9]{2})\b",
         re.IGNORECASE,
     ),

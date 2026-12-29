@@ -44,6 +44,7 @@ from lib.core.native_runtime import (
     get_native_python_version_error,
     get_native_runtime_error,
 )
+from lib.core.fingerprint import get_tls_impersonate_error, normalize_tls_impersonate
 from lib.core.filters import (
     parse_numeric_ranges,
     parse_size,
@@ -210,6 +211,16 @@ def parse_options() -> dict[str, Any]:
 
     if opt.request_backend not in REQUEST_BACKENDS:
         _fail("--request-backend must be one of: " + ", ".join(REQUEST_BACKENDS))
+
+    if opt.tls_impersonate:
+        if error := get_tls_impersonate_error(opt.tls_impersonate):
+            _fail(error)
+        if opt.request_backend == "native":
+            _fail(
+                "--tls-impersonate requires the Python request backend; "
+                "the native Rust backend uses rustls"
+            )
+        opt.tls_impersonate = normalize_tls_impersonate(opt.tls_impersonate)
 
     if (
         opt.request_backend == "native" or opt.wordlist_backend == "native"
@@ -766,6 +777,9 @@ def merge_config(opt: Values) -> Values:
     )
     opt.user_agent = opt.user_agent or config.safe_get("request", "user-agent")
     opt.cookie = opt.cookie or config.safe_get("request", "cookie")
+    opt.tls_impersonate = opt.tls_impersonate or config.safe_get(
+        "request", "tls-impersonate"
+    )
 
     # Connection
     opt.delay = (

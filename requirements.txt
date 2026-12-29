@@ -14,3 +14,4 @@ setuptools==83.0.0
 httpx==0.28.1
 socksio==1.0.0
 httpx-ntlm==1.4.0
+curl_cffi==0.17.1

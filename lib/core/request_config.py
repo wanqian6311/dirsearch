@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from lib.core.fingerprint import normalize_tls_impersonate
+
 
 @dataclass(frozen=True, slots=True)
 class RequestConfig:
@@ -27,6 +29,7 @@ class RequestConfig:
     cert_file: str | None = None
     key_file: str | None = field(default=None, repr=False)
     network_interface: str | None = None
+    tls_impersonate: str | None = None
     random_agents: bool = False
     follow_redirects: bool = False
     concurrency: int = 25
@@ -41,6 +44,9 @@ class RequestConfig:
         # Keep str bodies as str: each transport retains its existing encoding.
         object.__setattr__(self, "headers", tuple((k, v) for k, v in self.headers))
         object.__setattr__(self, "proxies", tuple(self.proxies))
+        object.__setattr__(
+            self, "tls_impersonate", normalize_tls_impersonate(self.tls_impersonate)
+        )
         if self.body is not None and not isinstance(self.body, str):
             object.__setattr__(self, "body", bytes(self.body))
 
@@ -58,6 +64,7 @@ class RequestConfig:
             cert_file=values["cert_file"],
             key_file=values["key_file"],
             network_interface=values["network_interface"],
+            tls_impersonate=values.get("tls_impersonate"),
             random_agents=values["random_agents"],
             follow_redirects=values["follow_redirects"],
             concurrency=values["thread_count"],

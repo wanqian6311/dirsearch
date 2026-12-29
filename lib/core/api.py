@@ -28,6 +28,13 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import requests
 
 from lib.core.exceptions import WordlistLimitError
+from lib.core.fingerprint import (
+    TLS_IMPERSONATE_AUTO,
+    get_tls_impersonate_error,
+    normalize_tls_impersonate,
+    tls_target_for_user_agent,
+)
+from lib.core.request_config import RequestConfig
 from lib.core.settings import DEFAULT_HEADERS, SCRIPT_PATH
 from lib.core.structures import OrderedSet
 from lib.core.wordlist_template import expand_template_line, normalize_placeholders
@@ -206,6 +213,7 @@ class FuzzerConfig:
     )
     verify_tls: bool = False
     user_agent: str | None = None
+    tls_impersonate: str | None = None
     result_predicate: Callable[[FuzzerResult], bool] | None = None
     session_factory: Callable[[], requests.Session] | None = None
     raise_on_error: bool = False
@@ -225,6 +233,7 @@ class FuzzerConfig:
         exclude_status_codes: Iterable[int] = frozenset({404}),
         verify_tls: bool = False,
         user_agent: str | None = None,
+        tls_impersonate: str | None = None,
         result_predicate: Callable[[FuzzerResult], bool] | None = None,
         session_factory: Callable[[], requests.Session] | None = None,
         raise_on_error: bool = False,
@@ -250,6 +259,7 @@ class FuzzerConfig:
             exclude_status_codes=frozenset(exclude_status_codes),
             verify_tls=verify_tls,
             user_agent=user_agent,
+            tls_impersonate=tls_impersonate,
             result_predicate=result_predicate,
             session_factory=session_factory,
             raise_on_error=raise_on_error,
@@ -261,6 +271,13 @@ class FuzzerConfig:
         if not isinstance(self.wordlist, (Wordlist, WordlistTemplate)):
             object.__setattr__(self, "wordlist", Wordlist(self.wordlist))
         object.__setattr__(self, "headers", dict(self.headers))
+        object.__setattr__(
+            self, "tls_impersonate", normalize_tls_impersonate(self.tls_impersonate)
+        )
+        if self.tls_impersonate and self.session_factory is not None:
+            raise ValueError(
+                "tls_impersonate cannot be combined with session_factory"
+            )
         object.__setattr__(self, "extensions", tuple(self.extensions))
         object.__setattr__(
             self, "include_status_codes", frozenset(self.include_status_codes)
@@ -286,16 +303,45 @@ class DirsearchFuzzer:
 
     def run(self) -> list[FuzzerResult]:
         results: list[FuzzerResult] = []
-        session = (
-            self.config.session_factory()
-            if self.config.session_factory
-            else requests.Session()
-        )
+        owns_session = self.config.session_factory is None
+        headers = {**DEFAULT_HEADERS, **dict(self.config.headers)}
+        if self.config.user_agent:
+            headers["user-agent"] = self.config.user_agent
+        curl_session = None
+        if self.config.tls_impersonate:
+            if error := get_tls_impersonate_error(self.config.tls_impersonate):
+                raise ValueError(error)
+            from lib.connection.ip_overrides import IPOverrides
+            from lib.connection.tls import build_sync_session
+
+            curl_session = build_sync_session(
+                RequestConfig(
+                    method=self.config.http_method,
+                    body=self.config.data,
+                    headers=tuple(headers.items()),
+                    timeout=self.config.timeout,
+                    tls_impersonate=self.config.tls_impersonate,
+                ),
+                cert=None,
+                network_interface=None,
+                ip_overrides=IPOverrides(),
+                headers=headers,
+            )
+            session = curl_session
+        else:
+            session = (
+                self.config.session_factory()
+                if self.config.session_factory
+                else requests.Session()
+            )
         try:
-            session.verify = self.config.verify_tls
-            headers = {**DEFAULT_HEADERS, **dict(self.config.headers)}
-            if self.config.user_agent:
-                headers["user-agent"] = self.config.user_agent
+            if curl_session is None:
+                session.verify = self.config.verify_tls
+            if owns_session and curl_session is None:
+                # Prevent library defaults (Connection: keep-alive, */* Accept,
+                # python-requests UA) from leaking into browser requests, while
+                # keeping caller-configured headers on factory sessions.
+                session.headers.clear()
 
             for path in self._wordlist():
                 try:
@@ -333,14 +379,40 @@ class DirsearchFuzzer:
     ) -> FuzzerResult:
         url = self._join_url(self.config.url, path)
         start = time.perf_counter()
-        response = session.request(
-            self.config.http_method,
-            url,
-            headers=headers,
-            data=self.config.data,
-            timeout=self.config.timeout,
-            allow_redirects=self.config.follow_redirects,
-        )
+        if self.config.tls_impersonate:
+            target = self.config.tls_impersonate
+            if target == TLS_IMPERSONATE_AUTO:
+                target = tls_target_for_user_agent(
+                    headers.get("user-agent") or ""
+                )
+            try:
+                response = session.request(
+                    self.config.http_method,
+                    url,
+                    headers=headers,
+                    data=self.config.data,
+                    timeout=self.config.timeout,
+                    allow_redirects=self.config.follow_redirects,
+                    verify=self.config.verify_tls,
+                    accept_encoding=headers.get("accept-encoding") or None,
+                    impersonate=target,
+                    quote=False,
+                    http_version="v2tls",
+                )
+            except Exception as error:
+                from lib.connection import tls as tls_backend
+
+                message, _ = tls_backend.format_curl_error(error, url)
+                raise requests.RequestException(message) from error
+        else:
+            response = session.request(
+                self.config.http_method,
+                url,
+                headers=headers,
+                data=self.config.data,
+                timeout=self.config.timeout,
+                allow_redirects=self.config.follow_redirects,
+            )
         body = response.content
         return FuzzerResult(
             url=url,

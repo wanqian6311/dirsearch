@@ -21,6 +21,7 @@ import sys
 import string
 from types import MappingProxyType
 
+from lib.core.fingerprint import DEFAULT_BROWSER_HEADERS
 from lib.utils.file import FileUtils
 
 # Version format: <major version>.<minor version>.<revision>[.<month>]
@@ -135,13 +136,7 @@ DEFAULT_TEST_SUFFIXES = ("/", "~")
 
 DEFAULT_TOR_PROXIES = ("socks5://127.0.0.1:9050", "socks5://127.0.0.1:9150")
 
-DEFAULT_HEADERS = MappingProxyType({
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36",
-    "accept": "*/*",
-    "accept-encoding": "*",
-    "keep-alive": "timeout=15, max=1000",
-    "cache-control": "max-age=0",
-})
+DEFAULT_HEADERS = DEFAULT_BROWSER_HEADERS
 
 
 def _get_default_session_dir() -> str:

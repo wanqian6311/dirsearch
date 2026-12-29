@@ -271,6 +271,7 @@ fn raw_http_uses_connection_override_without_changing_host_header() {
         request_header(&requests[0], "host"),
         Some(format!("xn--tst-bma.invalid.:{port}"))
     );
+    assert_eq!(request_header(&requests[0], "connection"), None);
 }
 
 #[cfg(target_os = "linux")]

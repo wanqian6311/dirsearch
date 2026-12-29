@@ -409,6 +409,101 @@ class AsyncResponse(BaseResponse):
         return self
 
 
+def _curl_header_items(headers) -> list[tuple[str, str]]:
+    return [
+        (name, value)
+        for name, value in headers.multi_items()
+        if value is not None
+    ]
+
+
+class CurlResponse(BaseResponse):
+    """Build a response from a streaming curl_cffi response."""
+
+    def __init__(
+        self,
+        url,
+        response,
+        elapsed: float = 0.0,
+        capture_full_body: bool = False,
+    ) -> None:
+        super().__init__(
+            url,
+            response.status_code,
+            _curl_header_items(response.headers),
+            elapsed,
+            (str(item.url) for item in response.history),
+            final_url=str(getattr(response, "url", url)),
+        )
+        declared_charset = _declared_charset(self.headers)
+        decode_binary_text = _should_decode_binary_text(
+            self.headers,
+            declared_charset,
+        )
+        capture = _BodyCapture(
+            self.headers,
+            capture_full_body or decode_binary_text,
+        )
+
+        for chunk in response.iter_content():
+            if not capture.add(chunk):
+                break
+        else:
+            capture.finish()
+
+        self.body = bytes(capture.body)
+        self._body_complete = capture.complete
+        self._body_digest = capture.body_digest
+        self.content = _decode_response_body(
+            self.body,
+            declared_charset or response.encoding,
+            decode_binary_text,
+        )
+
+
+class AsyncCurlResponse(BaseResponse):
+    @classmethod
+    async def create(
+        cls,
+        url,
+        response,
+        elapsed: float = 0.0,
+        capture_full_body: bool = False,
+    ) -> AsyncCurlResponse:
+        self = cls(
+            url,
+            response.status_code,
+            _curl_header_items(response.headers),
+            elapsed,
+            (str(item.url) for item in response.history),
+            final_url=str(getattr(response, "url", url)),
+        )
+        declared_charset = _declared_charset(self.headers)
+        decode_binary_text = _should_decode_binary_text(
+            self.headers,
+            declared_charset,
+        )
+        capture = _BodyCapture(
+            self.headers,
+            capture_full_body or decode_binary_text,
+        )
+        async for chunk in response.aiter_content():
+            if not capture.add(chunk):
+                break
+        else:
+            capture.finish()
+
+        self.body = bytes(capture.body)
+        self._body_complete = capture.complete
+        self._body_digest = capture.body_digest
+        self.content = _decode_response_body(
+            self.body,
+            declared_charset or response.encoding,
+            decode_binary_text,
+        )
+        return self
+
+
 class NativeResponse(BaseResponse):
     def __init__(
         self,

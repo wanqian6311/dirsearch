@@ -8,7 +8,11 @@ import os
 import sys
 import importlib.util
 import configparser
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
 
 block_cipher = None
 
@@ -53,7 +57,16 @@ hidden_imports += [
     'sniffio',
     'httpcore',
     'socksio',
+    'curl_cffi',
 ]
+
+try:
+    hidden_imports += collect_submodules('curl_cffi')
+    curl_cffi_datas = collect_data_files('curl_cffi')
+    curl_cffi_binaries = collect_dynamic_libs('curl_cffi')
+except Exception:
+    curl_cffi_datas = []
+    curl_cffi_binaries = []
 
 config = configparser.ConfigParser()
 config.read(os.path.join(PROJECT_ROOT, 'config.ini'))
@@ -69,6 +82,7 @@ if native_stack_enabled and importlib.util.find_spec('dirsearch_native') is not 
 datas = [
     (os.path.join(PROJECT_ROOT, 'db'), 'db'),
     (os.path.join(PROJECT_ROOT, 'config.ini'), '.'),
+    *curl_cffi_datas,
 ]
 
 # Add static directory if it exists
@@ -97,7 +111,7 @@ if sys.platform == "darwin":
 a = Analysis(
     [os.path.join(PROJECT_ROOT, 'dirsearch.py')],
     pathex=[PROJECT_ROOT],
-    binaries=[],
+    binaries=curl_cffi_binaries,
     datas=datas,
     hiddenimports=hidden_imports,
     hookspath=[],

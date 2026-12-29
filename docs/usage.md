@@ -98,6 +98,69 @@ The `db/` folder contains blacklist files. Paths in those files are filtered fro
 
 For example, if you add `admin.php` to `db/403_blacklist.txt`, any `admin.php` result with status `403` will be filtered from output.
 
+## HTTP Fingerprint
+
+All scan transports (synchronous Python, asynchronous Python, native Rust, and
+the importable `DirsearchFuzzer` API) use a modern Chrome-on-Windows browser
+profile by default instead of scanner-specific headers. Default requests send
+matching `User-Agent`, `Accept`, `Accept-Language`, `Accept-Encoding`, client
+hints (`sec-ch-ua*`), `Sec-Fetch-*`, and `Upgrade-Insecure-Requests` headers, and
+omit the legacy `Keep-Alive: timeout=15, max=1000` and `Accept-Encoding: *`
+values. Library-level defaults such as `User-Agent: python-requests/...`,
+`python-httpx/...`, and implicit `Connection: keep-alive` are cleared before
+sending.
+
+Override any default for your engagement:
+
+```sh
+python3 dirsearch.py -u https://target --user-agent "My Custom UA"
+python3 dirsearch.py -u https://target -H "Accept-Language: zh-CN,zh;q=0.9" -H "Cookie: SESSION=..."
+python3 dirsearch.py -u https://target --random-agent
+```
+
+`--random-agent` draws from the modernized `db/user-agents.txt` pool. In the
+Python backends, browser-specific headers (`Accept`, `Sec-Fetch-*`,
+`sec-ch-ua*`, and related hints) are switched to match the selected browser
+family on each request while preserving custom headers you supplied. In the
+native Rust backend, static Chromium client hints are omitted during random-UA
+mode so they cannot contradict a Firefox or Safari User-Agent. To permanently
+change the default fingerprint in source, edit `DEFAULT_BROWSER_HEADERS` and
+the UA pool in `lib/core/fingerprint.py` / `db/user-agents.txt`.
+
+### TLS and HTTP/2 fingerprints
+
+HTTP headers alone do not hide a scanner from WAFs that inspect the TLS
+ClientHello (JA3/JA4) or HTTP/2 settings. Enable browser TLS impersonation with
+`--tls-impersonate` to route Python scans through `curl_cffi`'s browser TLS
+stacks while keeping the same browser header profile:
+
+```sh
+# Follow the effective User-Agent family (Chrome, Firefox, or Safari)
+python3 dirsearch.py -u https://target --tls-impersonate auto
+python3 dirsearch.py -u https://target --random-agent --tls-impersonate auto
+
+# Or pin a specific curl_cffi target / family alias
+python3 dirsearch.py -u https://target --tls-impersonate chrome136
+python3 dirsearch.py -u https://target --tls-impersonate firefox
+```
+
+Supported values are `auto`, the family aliases `chrome`, `firefox`, and
+`safari`, and any browser target provided by the installed `curl_cffi` package
+(for example `chrome136`, `chrome142`, `firefox144`, or `safari184`). `auto`
+matches the selected browser family from the request `User-Agent` on every
+request, so it stays consistent with `--random-agent`; custom non-browser
+User-Agents fall back to the Chrome 136 target. The same option is available in
+`config.ini` as `tls-impersonate` under `[request]`.
+
+With this option enabled, the threaded and async Python backends negotiate
+browser-like TLS cipher suites, extensions, GREASE values, ALPN (`h2`/`http/1.1`
+over HTTPS), and HTTP/2 settings, and send no `Upgrade: h2c`/`Connection`
+upgrade headers over plain HTTP. The `DirsearchFuzzer` API accepts the same
+setting as `FuzzerConfig(tls_impersonate="auto")`. The native Rust backend keeps
+using rustls, so `--tls-impersonate` requires the Python request backend and is
+rejected with `--request-backend native`. Without `--tls-impersonate`, the
+default Python transports keep using OpenSSL/HTTPX as before.
+
 ## Filters
 
 Use `-i` / `--include-status` and `-x` / `--exclude-status` to include or exclude response status codes.

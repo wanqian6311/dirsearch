@@ -125,7 +125,7 @@ async fn raw_http_request_inner(
     let mut cookie_url = url.clone();
     cookie_url.set_path(target.split(['?', '#']).next().unwrap_or("/"));
     let mut wire_request = format!(
-        "{} {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n",
+        "{} {target} HTTP/1.1\r\nHost: {host_header}\r\n",
         request.method
     )
     .into_bytes();

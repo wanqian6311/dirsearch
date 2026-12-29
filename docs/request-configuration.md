@@ -8,7 +8,7 @@ a supplied mapping; it never imports the process-wide options dictionary.
 | Responsibility | Owner |
 | --- | --- |
 | Translate normalized CLI/session options | `RequestConfig.from_options()` at the controller boundary |
-| Method, body, headers, configured auth, proxies, TLS files, timeout, retries and pacing | Frozen `RequestConfig` |
+| Method, body, headers, configured auth, proxies, TLS files, TLS impersonation target, timeout, retries and pacing | Frozen `RequestConfig` |
 | Target URL/query, target auth, cookies, IP overrides and connection pools | Each requester and its session |
 | Matching policy | Separate immutable `FilterConfig`, shared with Python filtering |
 | Response destinations, presentation and replay selection | Separate immutable `ResultConfig` |
@@ -63,6 +63,11 @@ The normal CLI validation still owns input validation; this object is not a new
 CLI parser. Secret-bearing fields are omitted from its representation.
 The snapshot freezes option values. Existing environment-proxy behavior and
 loading certificate or User-Agent files still belong to the transports.
+`tls_impersonate` is normalized when the config is built (`None` disables the
+curl_cffi path, `auto` selects a browser target from each request's
+User-Agent, or an explicit curl_cffi target such as `chrome136` is used). It is
+only honored by the Python requesters and the public API; the native Rust
+backend uses rustls and rejects the CLI combination.
 
 To change run policy, construct a new config (or use `dataclasses.replace`) and
 create a new requester. Do not replace `requester.config` on a live requester:

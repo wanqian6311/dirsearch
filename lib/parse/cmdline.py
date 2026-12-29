@@ -66,6 +66,7 @@ COMMON_HELP_OPTIONS = frozenset(
         "--header",
         "--follow-redirects",
         "--random-agent",
+        "--tls-impersonate",
         "--user-agent",
         "--cookie",
         "--auth",
@@ -704,7 +705,10 @@ def parse_arguments(arguments: list[str] | None = None) -> Values:
         action="store",
         dest="request_backend",
         metavar="BACKEND",
-        help="Request backend: python, native (default: python)",
+        help=(
+            "Request backend: python, native (default: python; "
+            "native does not support --tls-impersonate)"
+        ),
     )
     request.add_option(
         "-d", "--data", action="store", dest="data", help="HTTP request data"
@@ -769,6 +773,18 @@ def parse_arguments(arguments: list[str] | None = None) -> Values:
         dest="key_file",
         metavar="PATH",
         help="File contains client-side certificate private key (unencrypted)",
+    )
+    request.add_option(
+        "--tls-impersonate",
+        action="store",
+        dest="tls_impersonate",
+        metavar="TARGET",
+        help=(
+            "Impersonate a browser TLS/HTTP2 fingerprint with curl_cffi "
+            "(Python backend only). TARGET is auto (match the User-Agent "
+            "family), a family alias (chrome, firefox, safari), or a "
+            "curl_cffi target such as chrome136; disabled by default"
+        ),
     )
     request.add_option("--user-agent", action="store", dest="user_agent")
     request.add_option("--cookie", action="store", dest="cookie")

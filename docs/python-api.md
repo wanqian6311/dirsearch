@@ -220,10 +220,15 @@ config = FuzzerConfig(
     timeout=5.0,
     follow_redirects=False,
     verify_tls=False,
+    tls_impersonate=None,  # e.g. "auto", "chrome136", "firefox144"
     include_status_codes={200, 204, 301, 302, 401, 403},
     exclude_status_codes={404},
 )
 ```
+
+Set `tls_impersonate` to `auto` (match the User-Agent browser family) or an
+explicit `curl_cffi` target to use a real browser TLS/HTTP2 fingerprint instead
+of the default requests stack. It cannot be combined with `session_factory`.
 
 For authenticated scans, proxies, retry adapters, or client certificates, provide
 a fresh `requests.Session` with `session_factory`:
